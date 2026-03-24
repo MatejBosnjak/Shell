@@ -26,6 +26,7 @@ import { execSync, spawn } from 'node:child_process';
 import { readdirSync, readFileSync, writeFileSync, statSync, watch, existsSync } from 'node:fs';
 import { join, basename } from 'node:path';
 
+const SCRIPT_PATH = new URL(import.meta.url).pathname;
 const REPOS_DIR = new URL('../repos', import.meta.url).pathname;
 const WORKTREES_DIR = new URL('../worktrees', import.meta.url).pathname;
 const CONFIG_PATH = new URL('./wt.json', import.meta.url).pathname;
@@ -105,15 +106,9 @@ function getEntries() {
       const dirName = basename(wt.path);
       const isActive = activeCwd === wt.path || activeCwd.startsWith(wt.path + '/');
 
-      // Get latest commit timestamp for sorting
-      let lastCommit = 0;
-      try {
-        lastCommit = parseInt(execSync('git log -1 --format=%ct', {
-          cwd: wt.path,
-          encoding: 'utf-8',
-          stdio: ['pipe', 'pipe', 'pipe'],
-        }).trim(), 10) || 0;
-      } catch {}
+      // Use directory mtime for sorting — avoids spawning git per worktree
+      let mtime = 0;
+      try { mtime = statSync(wt.path).mtimeMs; } catch {}
 
       let repoCol, branchCol, dirCol;
 
@@ -136,12 +131,12 @@ function getEntries() {
         display: `${repoCol} ${branchCol} ${dirCol}`,
         path: wt.path,
         repo: name,
-        lastCommit,
+        mtime,
       });
     }
   }
 
-  entries.sort((a, b) => b.lastCommit - a.lastCommit);
+  entries.sort((a, b) => b.mtime - a.mtime);
   return entries;
 }
 
@@ -158,6 +153,82 @@ if (listOnly) {
   for (const e of getEntries()) {
     console.log(`${e.display}  →  ${e.path}`);
   }
+  process.exit(0);
+}
+
+// --delete: delete a worktree with confirmation
+const deleteIdx = process.argv.indexOf('--delete');
+if (deleteIdx !== -1) {
+  const wtPath = process.argv[deleteIdx + 1];
+  if (!wtPath) {
+    process.stderr.write(`${c.yellow}No worktree path provided.${c.reset}\n`);
+    process.exit(1);
+  }
+
+  // Find the repo this worktree belongs to
+  const repoName = readdirSync(REPOS_DIR).find((name) => {
+    const repoPath = join(REPOS_DIR, name);
+    if (!statSync(repoPath).isDirectory() || !isGitRepo(repoPath)) return false;
+    return getWorktrees(repoPath).some((wt) => wt.path === wtPath);
+  });
+
+  if (!repoName) {
+    process.stderr.write(`${c.yellow}Worktree not found: ${wtPath}${c.reset}\n`);
+    process.exit(1);
+  }
+
+  const repoPath = join(REPOS_DIR, repoName);
+
+  // Block deletion of the base repo checkout
+  if (wtPath === repoPath) {
+    process.stderr.write(`${c.yellow}Cannot delete base repo checkout.${c.reset}\n`);
+    process.exit(1);
+  }
+
+  const branch = getWorktrees(repoPath).find((wt) => wt.path === wtPath)?.branch || '???';
+  process.stderr.write(
+    `\n${c.yellow}Delete worktree?${c.reset}\n` +
+    `  Repo:   ${c.cyan}${repoName}${c.reset}\n` +
+    `  Branch: ${c.green}${branch}${c.reset}\n` +
+    `  Path:   ${c.dim}${wtPath}${c.reset}\n\n` +
+    `${c.yellow}Press Y to confirm, any other key to cancel: ${c.reset}`,
+  );
+
+  await new Promise((resolve) => {
+    process.stdin.setRawMode(true);
+    process.stdin.resume();
+    process.stdin.setEncoding('utf-8');
+    process.stdin.once('data', (key) => {
+      process.stdin.setRawMode(false);
+      process.stdin.pause();
+      process.stderr.write('\n');
+
+      if (key.toLowerCase() !== 'y') {
+        process.stderr.write(`${c.dim}Cancelled.${c.reset}\n`);
+        process.exit(0);
+      }
+
+      try {
+        execSync(`git worktree remove ${JSON.stringify(wtPath)}`, {
+          cwd: repoPath,
+          encoding: 'utf-8',
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        process.stderr.write(`${c.green}Deleted: ${basename(wtPath)} (${branch})${c.reset}\n`);
+      } catch (err) {
+        const msg = err.stderr?.trim() || err.message;
+        if (msg.includes('contains modified or untracked files')) {
+          process.stderr.write(
+            `${c.yellow}Worktree has uncommitted changes. Clean it up first or use 'git worktree remove --force'.${c.reset}\n`,
+          );
+        } else {
+          process.stderr.write(`${c.yellow}${msg}${c.reset}\n`);
+        }
+      }
+      resolve();
+    });
+  });
+
   process.exit(0);
 }
 
@@ -298,9 +369,9 @@ if (configMode) {
 // --watch: watch for worktree changes and POST reload to fzf's --listen port
 if (watchMode) {
   const port = process.argv[process.argv.indexOf('--watch') + 1];
-  const filterArg = repoFilter ? ` --filter ${repoFilter}` : '';
-  const cwdArg = ` --cwd ${activeCwd}`;
-  const reloadCmd = `node ${new URL(import.meta.url).pathname} --list-fzf${filterArg}${cwdArg}`;
+  const filterArg = repoFilter ? ` --filter '${repoFilter}'` : '';
+  const cwdArg = ` --cwd '${activeCwd}'`;
+  const reloadCmd = `node '${SCRIPT_PATH}' --list-fzf${filterArg}${cwdArg}`;
   const watchers = [];
 
   // Debounce — git worktree add/remove touches multiple files
@@ -341,14 +412,14 @@ if (watchMode) {
   process.on('SIGTERM', () => { cleanup(); process.exit(0); });
   process.on('SIGINT', () => { cleanup(); process.exit(0); });
 
-  // Keep alive
-  setInterval(() => {}, 60000);
+  // Keep event loop alive
+  process.stdin.resume();
 } else {
   // Default: interactive fzf picker with live reload
-  const scriptPath = new URL(import.meta.url).pathname;
-  const filterArg = repoFilter ? ` --filter ${repoFilter}` : '';
-  const cwdArg = ` --cwd ${activeCwd}`;
-  const reloadCmd = `node ${scriptPath} --list-fzf${filterArg}${cwdArg}`;
+  const scriptPath = SCRIPT_PATH;
+  const filterArg = repoFilter ? ` --filter '${repoFilter}'` : '';
+  const cwdArg = ` --cwd '${activeCwd}'`;
+  const reloadCmd = `node '${scriptPath}' --list-fzf${filterArg}${cwdArg}`;
   const port = 10000 + Math.floor(Math.random() * 50000);
 
   try {
@@ -368,9 +439,10 @@ if (watchMode) {
         --ansi \
         --delimiter='\t' \
         --with-nth=1 \
-        --header=$'\x1b[2m  REPO               BRANCH                                         DIR\x1b[0m' \
+        --header=$'\x1b[2m  REPO               BRANCH                                         DIR  (BS: delete)\x1b[0m' \
         --listen=${port} \
         --bind="ctrl-r:reload(${reloadCmd})" \
+        --bind="bs:execute(node ${scriptPath} --delete {2})+reload(${reloadCmd})" \
         --bind="change:first"`,
       { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'inherit'] },
     ).trim();

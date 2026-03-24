@@ -78,6 +78,7 @@ wt -config
 |---|---|
 | Type | Fuzzy filter the list |
 | `Enter` | Select worktree and cd into it |
+| `Backspace` | Delete the highlighted worktree (with confirmation) |
 | `Ctrl-R` | Force refresh the list |
 | `Esc` | Cancel |
 
