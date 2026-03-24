@@ -34,49 +34,20 @@ parent/
 ├── worktrees/       # where git worktree add places new worktrees
 └── wt/
     ├── worktrees.mjs
-    ├── wt.json       # your config (git-ignored)
+    ├── wt.sh            # shell wrapper — source this from ~/.zshrc
+    ├── wt.json          # your config (git-ignored)
     └── wt.example.json
 ```
 
 ### 2. Shell integration
 
-Add to your `~/.zshrc` (or `~/.bashrc`):
+Add one line to your `~/.zshrc` (or `~/.bashrc`):
 
 ```bash
-WT_SCRIPT="/path/to/wt/worktrees.mjs"
-WT_CONFIG="/path/to/wt/wt.json"
-wt() {
-  if [ "$1" = "-config" ]; then
-    node "$WT_SCRIPT" --config
-    return
-  fi
-
-  local result
-  if [ -n "$1" ]; then
-    result=$(node "$WT_SCRIPT" --filter "$1" 2>/dev/null)
-  else
-    result=$(node "$WT_SCRIPT" 2>/dev/null)
-  fi
-  [ -z "$result" ] && return
-
-  local dir=$(echo "$result" | cut -f1)
-  local repo=$(echo "$result" | cut -f2)
-  cd "$dir" || return
-
-  # Run per-repo command from config if defined
-  if [ -f "$WT_CONFIG" ] && [ -n "$repo" ]; then
-    local cmd=$(node -e "
-      const c = JSON.parse(require('fs').readFileSync('$WT_CONFIG','utf-8'));
-      const cmd = c.commands?.['$repo'];
-      if (cmd) process.stdout.write(cmd);
-    " 2>/dev/null)
-    if [ -n "$cmd" ]; then
-      echo "\x1b[2mRunning: $cmd\x1b[0m"
-      eval "$cmd"
-    fi
-  fi
-}
+source "/path/to/wt/wt.sh"
 ```
+
+The `wt.sh` script auto-detects its own directory, so `worktrees.mjs` and `wt.json` are resolved relative to it — no hardcoded paths needed.
 
 ### 3. Config file
 
